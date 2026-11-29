@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // HistoricalAssessmentScoreEntry adalah satu nilai asli yang ditranskripsi
@@ -162,24 +164,6 @@ func validateHistoricalAssessmentScoreInput(in HistoricalAssessmentScoreInput, r
 	return parsed, nil
 }
 
-func lockHistoricalScoreRows(ctx context.Context, tx *sql.Tx, query string, args ...any) error {
-	rows, err := tx.QueryContext(ctx, query, args...)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id int64
-		if err = rows.Scan(&id); err != nil {
-			return err
-		}
-	}
-	if err = rows.Err(); err != nil {
-		return err
-	}
-	return rows.Close()
-}
-
 // HistoricalAssessmentScoreChoices hanya menampilkan kegiatan Sumatif lama
 // yang masih dimiliki guru dan yang ia ampu pada tanggal kegiatan.
 func (s *Store) HistoricalAssessmentScoreChoices(ctx context.Context, actor int64) ([]HistoricalAssessmentScoreActivityChoice, error) {
@@ -272,19 +256,7 @@ func (s *Store) previewHistoricalAssessmentScoresTx(ctx context.Context, tx *sql
 		return out, err
 	}
 	out.TeacherID = teacher
-	var sourceState string
-	err = tx.QueryRowContext(ctx, `SELECT jsonb_build_object('activity',to_jsonb(a),'teacher',to_jsonb(t),'user',to_jsonb(u),
-		'assignment',coalesce((SELECT jsonb_agg(to_jsonb(ta) ORDER BY ta.id) FROM app.teaching_assignments ta WHERE ta.teacher_id=a.teacher_id AND ta.semester_id=a.semester_id AND ta.class_id=a.class_id AND ta.subject_id=a.subject_id),'[]'::jsonb),
-		'finals',coalesce((SELECT jsonb_agg(to_jsonb(f) ORDER BY f.student_id,f.version) FROM app.semester_final_versions f WHERE f.semester_id=a.semester_id AND f.class_id=a.class_id AND f.subject_id=a.subject_id),'[]'::jsonb),
-		'weights',coalesce((SELECT to_jsonb(w) FROM app.semester_assessment_weights w WHERE w.semester_id=a.semester_id),'{}'::jsonb),
-		'calendar',coalesce((SELECT to_jsonb(cal) FROM app.semester_calendars cal WHERE cal.semester_id=a.semester_id),'{}'::jsonb),
-		'context_objectives',coalesce((SELECT jsonb_agg(jsonb_build_object('objective',to_jsonb(lo),'criteria',coalesce((SELECT jsonb_agg(to_jsonb(tc) ORDER BY tc.id) FROM app.tp_achievement_criteria tc WHERE tc.semester_id=lo.semester_id AND tc.class_id=lo.class_id AND tc.subject_id=lo.subject_id AND (tc.objective_id IS NULL OR tc.objective_id=lo.id)),'[]'::jsonb),'cp20',coalesce((SELECT to_jsonb(h) FROM app.historical_learning_objective_insertions h WHERE h.learning_objective_id=lo.id),'{}'::jsonb)) ORDER BY lo.id) FROM app.learning_objectives lo WHERE lo.school_year_id=a.school_year_id AND lo.semester_id=a.semester_id AND lo.class_id=a.class_id AND lo.subject_id=a.subject_id),'[]'::jsonb),
-		'context_activities',coalesce((SELECT jsonb_agg(jsonb_build_object('activity',to_jsonb(ca),'objectives',coalesce((SELECT jsonb_agg(to_jsonb(cao) ORDER BY cao.learning_objective_id) FROM app.assessment_activity_objectives cao WHERE cao.activity_id=ca.id),'[]'::jsonb),'scores',coalesce((SELECT jsonb_agg(jsonb_build_object('score',to_jsonb(sc),'corrections',coalesce((SELECT jsonb_agg(to_jsonb(cc) ORDER BY cc.version) FROM app.assessment_activity_score_corrections cc WHERE cc.initial_score_id=sc.id),'[]'::jsonb),'remedials',coalesce((SELECT jsonb_agg(to_jsonb(cr) ORDER BY cr.id) FROM app.assessment_activity_score_remedials cr WHERE cr.initial_score_id=sc.id),'[]'::jsonb)) ORDER BY sc.student_id,sc.learning_objective_id) FROM app.assessment_activity_initial_scores sc WHERE sc.assessment_activity_id=ca.id),'[]'::jsonb)) ORDER BY ca.id) FROM app.assessment_activities ca WHERE ca.semester_id=a.semester_id AND ca.class_id=a.class_id AND ca.subject_id=a.subject_id),'[]'::jsonb),
-		'exam_scores',coalesce((SELECT jsonb_agg(jsonb_build_object('score',to_jsonb(e),'corrections',coalesce((SELECT jsonb_agg(to_jsonb(ec) ORDER BY ec.version) FROM app.exam_score_corrections ec WHERE ec.initial_score_id=e.id),'[]'::jsonb),'remedials',coalesce((SELECT jsonb_agg(to_jsonb(er) ORDER BY er.id) FROM app.exam_score_remedials er WHERE er.initial_score_id=e.id),'[]'::jsonb)) ORDER BY e.student_id,e.component) FROM app.exam_initial_scores e WHERE e.semester_id=a.semester_id AND e.class_id=a.class_id AND e.subject_id=a.subject_id),'[]'::jsonb),
-		'objectives',coalesce((SELECT jsonb_agg(jsonb_build_object('objective',to_jsonb(lo),'relation',to_jsonb(ao),'cp21',to_jsonb(l)) ORDER BY lo.id) FROM app.assessment_activity_objectives ao JOIN app.learning_objectives lo ON lo.id=ao.learning_objective_id LEFT JOIN app.historical_assessment_objective_links l ON l.activity_id=ao.activity_id AND l.learning_objective_id=ao.learning_objective_id WHERE ao.activity_id=a.id),'[]'::jsonb),
-		'cp22',coalesce((SELECT jsonb_agg(jsonb_build_object('audit',to_jsonb(h),'detail',to_jsonb(d)) ORDER BY d.learning_objective_id) FROM app.historical_assessment_activity_insertions h JOIN app.historical_assessment_activity_objectives d ON d.audit_id=h.id WHERE h.activity_id=a.id),'[]'::jsonb),
-		'placements',coalesce((SELECT jsonb_agg(jsonb_build_object('placement',to_jsonb(p),'moves',coalesce((SELECT jsonb_agg(to_jsonb(m) ORDER BY m.effective_date,m.id) FROM app.student_class_moves m WHERE m.placement_id=p.id),'[]'::jsonb),'returns',coalesce((SELECT jsonb_agg(to_jsonb(r) ORDER BY r.effective_date,r.id) FROM app.student_school_returns r WHERE r.placement_id=p.id),'[]'::jsonb)) ORDER BY p.student_id,p.id) FROM app.student_placements p WHERE p.school_year_id=a.school_year_id AND (p.class_id=a.class_id OR EXISTS(SELECT 1 FROM app.student_class_moves m WHERE m.placement_id=p.id AND (m.from_class_id=a.class_id OR m.to_class_id=a.class_id)) OR EXISTS(SELECT 1 FROM app.student_school_returns r WHERE r.placement_id=p.id AND r.target_class_id=a.class_id))),'[]'::jsonb),
-		'scores',coalesce((SELECT jsonb_agg(jsonb_build_object('score',to_jsonb(sc),'corrections',coalesce((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.version) FROM app.assessment_activity_score_corrections c WHERE c.initial_score_id=sc.id),'[]'::jsonb),'remedials',coalesce((SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM app.assessment_activity_score_remedials r WHERE r.initial_score_id=sc.id),'[]'::jsonb)) ORDER BY sc.student_id,sc.learning_objective_id) FROM app.assessment_activity_initial_scores sc WHERE sc.assessment_activity_id=a.id),'[]'::jsonb))::text,
+	err = tx.QueryRowContext(ctx, `SELECT academic_write.cp23_source_fingerprint($2,a.id),
 		a.id,a.semester_id,a.class_id,a.subject_id,a.teacher_id,a.name,a.activity_date::text,a.school_year_id,
 		c.grade::text||c.name,s.name,y.name||' · Semester '||sm.number::text,
 		(SELECT count(DISTINCT f.student_id) FROM app.semester_final_versions f WHERE f.semester_id=a.semester_id AND f.class_id=a.class_id AND f.subject_id=a.subject_id)
@@ -294,23 +266,13 @@ func (s *Store) previewHistoricalAssessmentScoresTx(ctx context.Context, tx *sql
 		WHERE a.id=$1 AND a.teacher_id=$3 AND a.activity_type='sumatif'
 		AND EXISTS(SELECT 1 FROM app.teaching_assignments ta WHERE ta.teacher_id=a.teacher_id AND ta.semester_id=a.semester_id AND ta.class_id=a.class_id AND ta.subject_id=a.subject_id AND ta.effective_from<=a.activity_date AND (ta.effective_until IS NULL OR ta.effective_until>a.activity_date))
 		AND EXISTS(SELECT 1 FROM app.semester_final_versions f WHERE f.semester_id=a.semester_id AND f.class_id=a.class_id AND f.subject_id=a.subject_id)
-		AND (EXISTS(SELECT 1 FROM app.historical_assessment_objective_links l WHERE l.activity_id=a.id AND l.teacher_id=a.teacher_id) OR EXISTS(SELECT 1 FROM app.historical_assessment_activity_insertions h WHERE h.activity_id=a.id AND h.teacher_id=a.teacher_id))`, in.ActivityID, actor, teacher).Scan(&sourceState, &out.Activity.ID, &out.Activity.SemesterID, &out.Activity.ClassID, &out.Activity.SubjectID, &out.Activity.TeacherID, &out.Activity.Name, &out.Activity.Date, &out.Activity.SchoolYearID, &out.Activity.ClassName, &out.Activity.SubjectName, &out.Activity.SemesterName, &out.FinalCount)
+		AND (EXISTS(SELECT 1 FROM app.historical_assessment_objective_links l WHERE l.activity_id=a.id AND l.teacher_id=a.teacher_id) OR EXISTS(SELECT 1 FROM app.historical_assessment_activity_insertions h WHERE h.activity_id=a.id AND h.teacher_id=a.teacher_id))`, in.ActivityID, actor, teacher).Scan(&out.SourceFingerprint, &out.Activity.ID, &out.Activity.SemesterID, &out.Activity.ClassID, &out.Activity.SubjectID, &out.Activity.TeacherID, &out.Activity.Name, &out.Activity.Date, &out.Activity.SchoolYearID, &out.Activity.ClassName, &out.Activity.SubjectName, &out.Activity.SemesterName, &out.FinalCount)
 	if errors.Is(err, sql.ErrNoRows) {
 		return out, ErrForbidden
 	}
 	if err != nil {
-		return out, err
+		return out, historicalScoreDBError(err)
 	}
-	var usedSources string
-	if err = tx.QueryRowContext(ctx, `SELECT coalesce(jsonb_agg(jsonb_build_object(
-		'identity',lower(regexp_replace(btrim(source_identity),'[[:space:]]+',' ','g')),
-		'locator',lower(regexp_replace(btrim(source_locator),'[[:space:]]+',' ','g')),
-		'student_id',student_id,'objective_id',learning_objective_id
-	) ORDER BY id),'[]'::jsonb)::text FROM app.historical_assessment_initial_score_audits WHERE assessment_activity_id=$1`, in.ActivityID).Scan(&usedSources); err != nil {
-		return out, err
-	}
-	// Pemakaian lokator oleh batch lain juga bagian dari snapshot sumber.
-	sourceState += usedSources
 	out.Activity.ID = in.ActivityID
 	// Source date may not be in the future; validity is based on WIB.
 	var future bool
@@ -418,13 +380,9 @@ func (s *Store) previewHistoricalAssessmentScoresTx(ctx context.Context, tx *sql
 		}
 		entry := entryByKey[key]
 		var sourceUsed bool
-		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(
-			SELECT 1 FROM app.historical_assessment_initial_score_audits
-			WHERE assessment_activity_id=$1
-			  AND lower(regexp_replace(btrim(source_identity),'[[:space:]]+',' ','g'))=lower(regexp_replace(btrim($2),'[[:space:]]+',' ','g'))
-			  AND lower(regexp_replace(btrim(source_locator),'[[:space:]]+',' ','g'))=lower(regexp_replace(btrim($3),'[[:space:]]+',' ','g'))
-		)`, in.ActivityID, entry.SourceIdentity, entry.SourceLocator).Scan(&sourceUsed); err != nil {
-			return out, err
+		if err = tx.QueryRowContext(ctx, `SELECT academic_write.cp23_source_used($1,$2,$3,$4)`,
+			actor, in.ActivityID, entry.SourceIdentity, entry.SourceLocator).Scan(&sourceUsed); err != nil {
+			return out, historicalScoreDBError(err)
 		}
 		if sourceUsed {
 			return out, ErrConflict
@@ -533,19 +491,12 @@ func (s *Store) previewHistoricalAssessmentScoresTx(ctx context.Context, tx *sql
 		out.Students = append(out.Students, st)
 	}
 	out.ImpactNotice = "Nilai arsip kegiatan tidak menjadi sumber NH aktif. Nilai Final dan snapshot lama tidak diubah."
-	stateHash := sha256.Sum256([]byte(sourceState))
-	out.SourceFingerprint = hex.EncodeToString(stateHash[:])
-	inputJSON, err := json.Marshal(struct {
-		Input             HistoricalAssessmentScoreInput
-		SourceFingerprint string
-	}{in, out.SourceFingerprint})
-	if err != nil {
-		return out, err
-	}
-	sum := sha256.Sum256(inputJSON)
-	out.SnapshotToken = hex.EncodeToString(sum[:])
 	if expected != "" && expected != out.SourceFingerprint {
 		return HistoricalAssessmentScorePreview{}, ErrConflict
+	}
+	out.SnapshotToken, err = historicalScoreSnapshotToken(in, out.SourceFingerprint)
+	if err != nil {
+		return HistoricalAssessmentScorePreview{}, err
 	}
 	return out, nil
 }
@@ -670,17 +621,55 @@ func selectedObjectiveValue(selected map[int64]*big.Rat, objectiveID string) (*b
 	return nil, false
 }
 
-func (s *Store) ConfirmHistoricalAssessmentScores(ctx context.Context, actor int64, req HistoricalAssessmentScoreConfirmation) (int64, error) {
-	parsed, err := validateHistoricalAssessmentScoreInput(req.Input, true)
+const historicalScoreVersion = "v2:"
+
+func validHistoricalScoreV2(value string) bool {
+	if !strings.HasPrefix(value, historicalScoreVersion) {
+		return false
+	}
+	digest := strings.TrimPrefix(value, historicalScoreVersion)
+	decoded, err := hex.DecodeString(digest)
+	return err == nil && len(decoded) == sha256.Size && strings.ToLower(digest) == digest
+}
+
+func historicalScoreSnapshotToken(in HistoricalAssessmentScoreInput, fingerprint string) (string, error) {
+	// Nama dan urutan field ini juga dipakai writer ketika mengikat byte input.
+	payload, err := json.Marshal(struct {
+		Input             HistoricalAssessmentScoreInput
+		SourceFingerprint string
+	}{in, fingerprint})
 	if err != nil {
+		return "", err
+	}
+	hash := sha256.Sum256(payload)
+	return historicalScoreVersion + hex.EncodeToString(hash[:]), nil
+}
+
+func historicalScoreDBError(err error) error {
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) {
+		switch {
+		case pg.Code == "40001":
+			return ErrConflict
+		case pg.Code == "42501" && pg.Message == "Akses CP23 ditolak":
+			return ErrForbidden
+		case pg.Code == "22023":
+			return ValidationError("Nilai atau bukti historis tidak valid. Periksa pratinjau.")
+		}
+	}
+	return dbError(err)
+}
+
+func (s *Store) ConfirmHistoricalAssessmentScores(ctx context.Context, actor int64, req HistoricalAssessmentScoreConfirmation) (int64, error) {
+	if _, err := validateHistoricalAssessmentScoreInput(req.Input, true); err != nil {
 		return 0, err
 	}
 	if !validSubmissionUUID(req.SubmissionKey) {
 		return 0, ValidationError("Identitas pengiriman tidak valid.")
 	}
-	token, err := hex.DecodeString(req.SnapshotToken)
-	if err != nil || len(token) != sha256.Size {
-		return 0, ValidationError("Snapshot pratinjau tidak valid.")
+	// Token v1 yang belum dikonfirmasi harus meminta pratinjau v2 baru.
+	if !validHistoricalScoreV2(req.SnapshotToken) {
+		return 0, ErrConflict
 	}
 	requestBytes, err := json.Marshal(req)
 	if err != nil {
@@ -692,51 +681,18 @@ func (s *Store) ConfirmHistoricalAssessmentScores(ctx context.Context, actor int
 		return 0, err
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(742009)`); err != nil {
-		return 0, err
+
+	// s.begin sudah memakai advisory lock proyek. Lookup dilakukan sebelum
+	// pratinjau ulang agar replay tetap sah setelah batch memakai sel/lokator.
+	var previous sql.NullInt64
+	if err = tx.QueryRowContext(ctx, `SELECT academic_write.cp23_replay($1,$2,$3::uuid,$4)`,
+		actor, req.Input.ActivityID, req.SubmissionKey, requestHash[:]).Scan(&previous); err != nil {
+		return 0, historicalScoreDBError(err)
 	}
-	teacher, err := learningObjectiveTeacherID(ctx, tx, actor)
-	if err != nil {
-		return 0, err
+	if previous.Valid {
+		return previous.Int64, nil
 	}
-	var oldID int64
-	var oldHash []byte
-	err = tx.QueryRowContext(ctx, `SELECT id,request_sha256 FROM app.historical_assessment_score_batches WHERE actor_id=$1 AND teacher_id=$2 AND submission_key=$3::uuid`, actor, teacher, req.SubmissionKey).Scan(&oldID, &oldHash)
-	if err == nil {
-		if !equalHash(oldHash, requestHash[:]) {
-			return 0, ErrConflict
-		}
-		return oldID, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return 0, err
-	}
-	// Kunci sumber dan semua fakta yang dapat mengubah hak atau kelayakan sebelum
-	// menghitung ulang fingerprint dan menulis satu batch atomik.
-	var owner int64
-	if err = tx.QueryRowContext(ctx, `SELECT teacher_id FROM app.assessment_activities WHERE id=$1 FOR UPDATE`, req.Input.ActivityID).Scan(&owner); errors.Is(err, sql.ErrNoRows) {
-		return 0, ErrNotFound
-	}
-	if err != nil {
-		return 0, err
-	}
-	if owner != teacher {
-		return 0, ErrForbidden
-	}
-	if err = lockHistoricalScoreRows(ctx, tx, `SELECT id FROM app.teaching_assignments WHERE teacher_id=$1 AND (semester_id,class_id,subject_id)=(SELECT semester_id,class_id,subject_id FROM app.assessment_activities WHERE id=$2) ORDER BY id FOR SHARE`, teacher, req.Input.ActivityID); err != nil {
-		return 0, err
-	}
-	if err = lockHistoricalScoreRows(ctx, tx, `SELECT f.id FROM app.semester_final_versions f WHERE (f.semester_id,f.class_id,f.subject_id)=(SELECT semester_id,class_id,subject_id FROM app.assessment_activities WHERE id=$1) ORDER BY f.id FOR SHARE`, req.Input.ActivityID); err != nil {
-		return 0, err
-	}
-	if err = lockHistoricalScoreRows(ctx, tx, `SELECT lo.id FROM app.assessment_activity_objectives ao JOIN app.learning_objectives lo ON lo.id=ao.learning_objective_id WHERE ao.activity_id=$1 ORDER BY lo.id FOR SHARE OF ao,lo`, req.Input.ActivityID); err != nil {
-		return 0, err
-	}
-	for _, v := range parsed {
-		if err = lockHistoricalScoreRows(ctx, tx, `SELECT id FROM app.student_placements WHERE student_id=$1 AND school_year_id=(SELECT school_year_id FROM app.semesters WHERE id=(SELECT semester_id FROM app.assessment_activities WHERE id=$2)) ORDER BY id FOR SHARE`, v.studentID, req.Input.ActivityID); err != nil {
-			return 0, err
-		}
-	}
+
 	preview, err := s.previewHistoricalAssessmentScoresTx(ctx, tx, actor, req.Input, 1, "")
 	if err != nil {
 		return 0, err
@@ -761,33 +717,19 @@ func (s *Store) ConfirmHistoricalAssessmentScores(ctx context.Context, actor int
 	if err != nil {
 		return 0, err
 	}
-	var batchID int64
-	err = tx.QueryRowContext(ctx, `INSERT INTO app.historical_assessment_score_batches(assessment_activity_id,school_year_id,semester_id,class_id,subject_id,teacher_id,actor_id,activity_date,reason,verification,impact_snapshot,preview_sha256,request_sha256,submission_key) SELECT a.id,a.school_year_id,a.semester_id,a.class_id,a.subject_id,a.teacher_id,$2,a.activity_date,$3,$4,$5::jsonb,$6,$7,$8::uuid FROM app.assessment_activities a WHERE a.id=$1 RETURNING id`, req.Input.ActivityID, actor, strings.TrimSpace(req.Input.Reason), strings.TrimSpace(req.Input.Verification), string(previewRaw), token, requestHash[:], req.SubmissionKey).Scan(&batchID)
+	inputBytes, err := json.Marshal(req.Input)
 	if err != nil {
-		return 0, dbError(err)
+		return 0, err
 	}
-	for i, entry := range req.Input.Entries {
-		value := formatScore(parsed[i].cents)
-		var placement int64
-		err = tx.QueryRowContext(ctx, `SELECT p.id FROM app.student_placements p JOIN app.assessment_activities a ON a.id=$2 WHERE p.student_id=$1 AND p.school_year_id=a.school_year_id AND p.starts_on IS NOT NULL AND p.starts_on<=a.activity_date AND app.student_placement_class_at(p.id,a.activity_date)=a.class_id ORDER BY p.id FOR SHARE`, entry.StudentID, req.Input.ActivityID).Scan(&placement)
-		if errors.Is(err, sql.ErrNoRows) {
-			return 0, ErrConflict
-		}
-		if err != nil {
-			return 0, err
-		}
-		// Validasi sebelum transaksi memastikan nilai sumber sama dengan catatan.
-		_, err = tx.ExecContext(ctx, `INSERT INTO app.historical_assessment_initial_score_audits(batch_id,assessment_activity_id,school_year_id,semester_id,class_id,subject_id,teacher_id,actor_id,activity_date,learning_objective_id,student_id,placement_id,score,source_kind,source_identity,source_locator,source_score,source_result,verification) SELECT $1,a.id,a.school_year_id,a.semester_id,a.class_id,a.subject_id,a.teacher_id,$2,a.activity_date,$3,$4,$5,$6,$7,$8,$9,$10::numeric,$11,$12 FROM app.assessment_activities a WHERE a.id=$13`, batchID, actor, entry.ObjectiveID, entry.StudentID, placement, value, entry.SourceKind, strings.TrimSpace(entry.SourceIdentity), strings.TrimSpace(entry.SourceLocator), value, strings.TrimSpace(entry.SourceResult), strings.TrimSpace(entry.Verification), req.Input.ActivityID)
-		if err != nil {
-			return 0, dbError(err)
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO app.assessment_activity_initial_scores(assessment_activity_id,learning_objective_id,school_year_id,semester_id,class_id,subject_id,student_id,placement_id,activity_date_snapshot,score,recorded_by) SELECT a.id,$2,a.school_year_id,a.semester_id,a.class_id,a.subject_id,$3,$4,a.activity_date,$5::numeric,$6 FROM app.assessment_activities a WHERE a.id=$1`, req.Input.ActivityID, entry.ObjectiveID, entry.StudentID, placement, value, actor)
-		if err != nil {
-			return 0, dbError(err)
-		}
+	// Penulis mengunci fakta, memeriksa ulang token, lalu menyimpan audit dan
+	// nilai. Runtime tidak memiliki hak untuk menulis langsung ke tabel itu.
+	var batchID int64
+	if err = tx.QueryRowContext(ctx, `SELECT academic_write.confirm_historical_assessment_scores($1,$2,$3,$4::jsonb)`,
+		actor, requestBytes, inputBytes, string(previewRaw)).Scan(&batchID); err != nil {
+		return 0, historicalScoreDBError(err)
 	}
 	if err = tx.Commit(); err != nil {
-		return 0, dbError(err)
+		return 0, historicalScoreDBError(err)
 	}
 	return batchID, nil
 }
@@ -803,34 +745,31 @@ func (s *Store) HistoricalAssessmentScoreResult(ctx context.Context, actor, batc
 	if err != nil {
 		return out, err
 	}
-	var raw []byte
-	err = tx.QueryRowContext(ctx, `SELECT h.assessment_activity_id,h.recorded_at::text,h.impact_snapshot FROM app.historical_assessment_score_batches h WHERE h.id=$1 AND h.actor_id=$2 AND h.teacher_id=$3`, batchID, actor, teacher).Scan(&out.Activity.ID, &out.RecordedAt, &raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return out, ErrForbidden
-	}
+	rows, err := tx.QueryContext(ctx, `SELECT * FROM academic_write.cp23_result($1,$2)`, actor, batchID)
 	if err != nil {
-		return out, err
+		return out, historicalScoreDBError(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var e HistoricalAssessmentScoreEntry
+		if err = rows.Scan(&out.Activity.ID, &out.RecordedAt, &e.StudentID, &e.StudentName, &e.ObjectiveID,
+			&e.Value, &e.SourceKind, &e.SourceIdentity, &e.SourceLocator, &e.SourceScore, &e.SourceResult,
+			&e.Verification); err != nil {
+			return out, err
+		}
+		out.Entries = append(out.Entries, e)
+	}
+	if err = rows.Err(); err != nil {
+		return out, historicalScoreDBError(err)
+	}
+	if len(out.Entries) == 0 {
+		return out, ErrForbidden
 	}
 	if err = tx.QueryRowContext(ctx, `SELECT a.semester_id,a.class_id,a.subject_id,a.teacher_id,a.name,a.activity_date::text,c.grade::text||c.name,s.name,y.name||' · Semester '||sm.number::text FROM app.assessment_activities a JOIN app.semesters sm ON sm.id=a.semester_id JOIN app.school_years y ON y.id=sm.school_year_id JOIN app.classes c ON c.id=a.class_id JOIN app.subjects s ON s.id=a.subject_id WHERE a.id=$1 AND a.teacher_id=$2`, out.Activity.ID, teacher).Scan(&out.Activity.SemesterID, &out.Activity.ClassID, &out.Activity.SubjectID, &out.Activity.TeacherID, &out.Activity.Name, &out.Activity.Date, &out.Activity.ClassName, &out.Activity.SubjectName, &out.Activity.SemesterName); err != nil {
 		return out, ErrForbidden
 	}
 	out.Activity.Objectives, err = historicalScoreObjectives(ctx, tx, teacher, out.Activity.ID)
 	if err != nil {
-		return out, err
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT h.student_id,st.name,h.learning_objective_id,h.score::text,h.source_kind,h.source_identity,h.source_locator,coalesce(h.source_score::text,''),h.source_result,h.verification FROM app.historical_assessment_initial_score_audits h JOIN app.students st ON st.id=h.student_id WHERE h.batch_id=$1 ORDER BY h.student_id,h.learning_objective_id`, batchID)
-	if err != nil {
-		return out, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var e HistoricalAssessmentScoreEntry
-		if err = rows.Scan(&e.StudentID, &e.StudentName, &e.ObjectiveID, &e.Value, &e.SourceKind, &e.SourceIdentity, &e.SourceLocator, &e.SourceScore, &e.SourceResult, &e.Verification); err != nil {
-			return out, err
-		}
-		out.Entries = append(out.Entries, e)
-	}
-	if err = rows.Err(); err != nil {
 		return out, err
 	}
 	out.BatchID = batchID

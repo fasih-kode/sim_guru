@@ -1,6 +1,38 @@
 package academic
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
+
+func TestHistoricalAssessmentScoreSnapshotV2(t *testing.T) {
+	in := historicalScoreInputForTest("82,50", "82,50", "arsip_manual", "Halaman 1")
+	in.Reason = "Arsip é & <salinan>"
+	fingerprint := "v2:" + strings.Repeat("a", 64)
+	token, err := historicalScoreSnapshotToken(in, fingerprint)
+	if err != nil || !validHistoricalScoreV2(token) {
+		t.Fatalf("snapshot v2 tidak sah: %v", err)
+	}
+	again, err := historicalScoreSnapshotToken(in, fingerprint)
+	if err != nil || again != token {
+		t.Fatal("sumber dan input sama harus menghasilkan token sama")
+	}
+	in.Reason += " berbeda"
+	changed, err := historicalScoreSnapshotToken(in, fingerprint)
+	if err != nil || changed == token {
+		t.Fatal("token harus mengikat perubahan input")
+	}
+	in.Reason = "Arsip é & <salinan>"
+	changed, err = historicalScoreSnapshotToken(in, "v2:"+strings.Repeat("b", 64))
+	if err != nil || changed == token {
+		t.Fatal("token harus mengikat perubahan fingerprint")
+	}
+	for _, unsupported := range []string{token[3:], "v3:" + token[3:], strings.ToUpper(token), token + "0"} {
+		if validHistoricalScoreV2(unsupported) {
+			t.Fatal("versi atau bentuk token yang tidak didukung diterima")
+		}
+	}
+}
 
 func historicalScoreInputForTest(value, sourceScore, sourceKind, locator string) HistoricalAssessmentScoreInput {
 	return HistoricalAssessmentScoreInput{
